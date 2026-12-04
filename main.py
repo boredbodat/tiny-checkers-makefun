@@ -1,87 +1,132 @@
-# Tiny engine starter (MIT, see LICENSE): a working checkers entry to start
-# from. It plays every game of the gauntlet through the env at
-# MAKEFUN_ENV_URL: POST /game {} serves the game in play, POST /move
-# {game, move} plays a move, and the loop ends when the env answers status
-# "done".
-#
-# Its checkers is one move deep: of the legal moves the env lists (a
-# capture is compulsory, so when one exists they all capture), it plays the
-# one that takes the most pieces, then one that crowns a man, then one that
-# moves a man rather than a king, then the first in the env's order. No
-# clock and no random: the same position always gets the same move, so the
-# trial's replay matches.
-#
-# Make it stronger with a real search under a fixed node or depth budget,
-# never a clock: the env keeps your clock (clock_ms for the trial,
-# clock_left_ms in every answer), and a move sized from it can differ on
-# the replay. The house engines vary by the trial's sealed seed, so a line
-# memorised from one game need not win the next. The rule: this file is
-# the whole engine, at most 4,096 bytes as committed, Python 3.13 standard
-# library only.
-
-import json
-import os
-import sys
-import urllib.error
-import urllib.request
-
-ENV_URL = os.environ.get("MAKEFUN_ENV_URL") or sys.exit("MAKEFUN_ENV_URL is not set")
-FILES = "abcdefgh"
-
-
-def post(path, body):
-    """POST a JSON body to the env and return its JSON answer."""
-    req = urllib.request.Request(
-        ENV_URL + path,
-        data=json.dumps(body).encode(),
-        headers={"content-type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req) as res:
-            return json.load(res)
-    except urllib.error.HTTPError as e:
-        sys.exit(f"{path}: HTTP {e.code} {e.read().decode(errors='replace')}")
-
-
-def board_of(position):
-    """The position's pieces as {square: letter}, e.g. {"a1": "b", "h8": "W"}.
-
-    The position's first field holds one letter for each dark square, rank by
-    rank from Black's side: a1 c1 e1 g1, b2 d2 f2 h2, ... b8 d8 f8 h8.
-    """
-    board = {}
-    for i, letter in enumerate(position.split()[0]):
-        rank = i // 4
-        file = (i % 4) * 2 + rank % 2
-        board[FILES[file] + str(rank + 1)] = letter
-    return board
-
-
-def squares(move):
-    """A move's squares in turn: "a3c5e7" is ["a3", "c5", "e7"]."""
-    return [move[i:i + 2] for i in range(0, len(move), 2)]
-
-
-def choose(position, legal):
-    """The legal move that takes the most, with the fixed tie-break."""
-    board = board_of(position)
-
-    def rank(move):
-        path = squares(move)
-        piece = board[path[0]]
-        jumps = len(path) - 1 if abs(int(path[1][1]) - int(path[0][1])) == 2 else 0
-        far = "8" if piece == "b" else "1" if piece == "w" else None
-        crowns = far is not None and path[-1][1] == far
-        return (-jumps, not crowns, piece.isupper())
-
-    return min(legal, key=rank)
-
-
-while True:
-    g = post("/game", {})
-    if g["status"] == "done":
-        break
-    while g["status"] == "your_move":
-        g = post("/move", {"game": g["game"], "move": choose(g["position"], g["legal_moves"])})
-    print(f"game {g['game']}: {g['outcome']} by {g['reason']}", file=sys.stderr)
-print(f"done: {g.get('wins')} won, {g.get('draws')} drawn, {g.get('losses')} lost", file=sys.stderr)
+# Tiny checkers for make.fun (MIT). Board: 32 letters in the env's square
+# order, "." empty, b/B black man/king, w/W white man/king.
+NAME = []
+NB = []  # NB[s]: (step, jump) squares per direction, -1 off the board
+K = []  # king centrality
+R = (6, 0, 2, 4, 7, 11, 16)  # man bonus by ranks advanced
+for s in range(32):
+ r, f = s >> 2, s % 4 * 2 + (s >> 2 & 1)
+ NAME.append("abcdefgh"[f] + str(r + 1))
+ K.append(8 - abs(2 * r - 7) - abs(2 * f - 7))
+ NB.append([tuple((r + a * i) * 4 + (f + c * i >> 1)
+  if 0 <= r + a * i < 8 and 0 <= f + c * i < 8 else -1
+  for i in (1, 2))
+  for a, c in ((1, -1), (1, 1), (-1, -1), (-1, 1))])
+def dirs(pc, s):
+ return NB[s] if pc in "BW" else NB[s][:2] if pc == "b" else NB[s][2:]
+def promote(pc, s):
+ return pc.upper() if pc == "b" and s > 27 or pc == "w" and s < 4 else pc
+def moves(b, side):  # [(path, board after)]: captures if any, else steps
+ foe = "wW" if side == "b" else "bB"
+ out = []
+ def jump(s, b, path):
+  pc, more = b[s], 0
+  for m, j in dirs(pc, s):
+   if j >= 0 and b[m] in foe and b[j] == ".":
+    n = b[:]
+    n[s] = n[m] = "."
+    n[j] = q = promote(pc, j)
+    more = 1
+    if q != pc:
+     out.append((path + [j], n))
+    else:
+     jump(j, n, path + [j])
+  if not more and path[1:]:
+   out.append((path, b))
+ own = [s for s in range(32) if b[s] in side + side.upper()]
+ for s in own:
+  jump(s, b, [s])
+ if not out:
+  for s in own:
+   for m, j in dirs(b[s], s):
+    if m >= 0 and b[m] == ".":
+     n = b[:]
+     n[s] = "."
+     n[m] = promote(b[s], m)
+     out.append(([s, m], n))
+ return out
+def is_capture(path):  # a step moves 3-5 squares, a jump 7 or 9
+ return abs(path[1] - path[0]) > 5
+def move_text(path):
+ return "".join(NAME[s] for s in path)
+def ev(b, s):  # material, position, and trades when ahead
+ e = m = n = 0
+ for i, c in enumerate(b):
+  if c != ".":
+   k = c in "BW"
+   g = 1 if c in "bB" else -1
+   v = 130 if k else 100
+   m += g * v
+   e += g * (v + (K[i] if k else R[i >> 2 if c == "b" else 7 - (i >> 2)]))
+   n += 1
+ e += m * (24 - n) // 48
+ return e if s == "b" else -e
+MATE = 10**5
+T = {}  # position -> best path (move ordering only)
+H = {}  # history: (from, to) -> cut-off weight
+N = L = 0  # nodes searched, node budget
+def S(b, s, q, d, a, z, p):  # negamax; q quiet plies, p game ply
+ global N
+ N += 1
+ if N > L:
+  raise OverflowError  # budget spent: drop the iteration
+ if q > 39:
+  return 0
+ ms = moves(b, s)
+ if not ms:
+  return p - MATE
+ if p > 399:
+  return 0
+ c = is_capture(ms[0][0])
+ if d < 1 and not c:  # quiescence: captures are searched on
+  return ev(b, s)
+ k = "".join(b) + s
+ h = T.get(k)
+ ms.sort(key=lambda x: (x[0] != h, -H.get((x[0][0], x[0][-1]), 0)))
+ o = "w" if s == "b" else "b"
+ best = -MATE
+ for path, n in ms:
+  v = -S(n, o, 0 if c else q + 1, d - 1, -z, -a, p + 1)
+  if v > best:
+   best, T[k] = v, path
+   if v > a:
+    a = v
+    if a >= z:
+     x = path[0], path[-1]
+     H[x] = H.get(x, 0) + d * d
+     break
+ return best
+def choose(b, s, q, p, budget):  # iterative deepening within budget nodes
+ global N, L
+ ms = moves(b, s)
+ if len(ms) < 2:
+  return ms[0][0]
+ T.clear()
+ H.clear()
+ N, L, pick, k = 0, budget, ms[0][0], "".join(b) + s
+ for d in range(1, 99):
+  try:
+   v = S(b, s, q, d, -MATE, MATE, p)
+  except OverflowError:
+   break
+  pick = T[k]
+  if v > MATE - 999:
+   break
+ return pick
+if __name__ == "__main__":  # play every game the env serves, then exit
+ import json, os, urllib.request
+ URL = os.environ["MAKEFUN_ENV_URL"]
+ def post(path, body):
+  r = urllib.request.Request(URL + path, json.dumps(body).encode(),
+   {"content-type": "application/json"})
+  with urllib.request.urlopen(r) as f:
+   return json.load(f)
+ while (g := post("/game", {}))["status"] != "done":
+  while g["status"] == "your_move":
+   legal = g["legal_moves"]
+   cells, s, q = g["position"].split()
+   try:  # a fixed node budget, never a clock: the replay plays the same
+    mv = move_text(choose(list(cells), s, int(q), g["plies"], 7000))
+   except Exception:
+    mv = ""
+   g = post("/move", {"game": g["game"], "move": mv if mv in legal else legal[0]})
